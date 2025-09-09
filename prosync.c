@@ -28,6 +28,7 @@ typedef struct {
   long long  threshold; // bytes
   comp_t     comp;
   int        threads;   // for pbzip2/zstd
+  int        verbose;   // -v/--verbose
 } cfg_t;
 
 static void die(const char *fmt, ...) {
@@ -42,9 +43,9 @@ static void usage(FILE *out) {
   fprintf(out,
     "prosync %s\n\n"
     "Usage:\n"
-    "  prosync push  -s SRC -d DST [-r user@host] [--threshold 5GB] [--comp none|gzip|pbzip2|zstd] [-p N]\n"
-    "  prosync pull  -s SRC -d DST -r user@host   [--threshold 5GB] [--comp none|gzip|pbzip2|zstd] [-p N]\n"
-    "  prosync local -s SRC -d DST                [--threshold 5GB] [--comp none|gzip|pbzip2|zstd] [-p N]\n"
+    "  prosync push  -s SRC -d DST [-r user@host] [--threshold 5GB] [--comp none|gzip|pbzip2|zstd] [-p N] [-v]\n"
+    "  prosync pull  -s SRC -d DST -r user@host   [--threshold 5GB] [--comp none|gzip|pbzip2|zstd] [-p N] [-v]\n"
+    "  prosync local -s SRC -d DST                [--threshold 5GB] [--comp none|gzip|pbzip2|zstd] [-p N] [-v]\n"
     "\n"
     "Options:\n"
     "  -s, --source PATH       Source path (file or directory) on sending side\n"
@@ -53,6 +54,7 @@ static void usage(FILE *out) {
     "  --threshold SIZE        e.g. 5GB, 5000MB, 1048576KB, or bytes; default 5GB\n"
     "  --comp {none|gzip|pbzip2|zstd}  Compression (default: none)\n"
     "  -p, --pbthreads N       Threads for pbzip2/zstd (default: 60)\n"
+    "  -v, --verbose           Verbose tar (-v)\n"
     "  --version               Show version\n",
     VERSION
   );
@@ -88,8 +90,8 @@ static long long parse_size(const char *s) {
   if (strncasecmp(end, "gb", 2) == 0) n *= 1024LL*1024LL*1024LL;
   else if (strncasecmp(end, "mb", 2) == 0) n *= 1024LL*1024LL;
   else if (strncasecmp(end, "kb", 2) == 0) n *= 1024LL;
-  else if (*end == '\0') /* bytes */ ;
-  else {/* unknown suffix */} ;
+  else if (*end == '\0') { /* bytes */ }
+  else { /* unknown suffix, treat as bytes */ }
   return n;
 }
 
@@ -110,54 +112,103 @@ static void ensure_dst_dir(const char *dst) {
   if (rc != 0) die("Failed to create destination directory");
 }
 
+/* --------- Pipeline builders --------- */
+
 static void build_local_pipeline(char *buf, size_t bufsz, const cfg_t *c, int use_comp) {
   const char *parent = ".";
   const char *base = c->src;
 
-  char *srcdup = strdup(c->src);
   char *dircopy = strdup(c->src);
   char *basecopy = strdup(c->src);
-  if (!srcdup || !dircopy || !basecopy) die("OOM");
+  if (!dircopy || !basecopy) die("OOM");
 
   parent = dirname(dircopy);
   base   = basename(basecopy);
 
-  char compw[128] = "";
-  char compr[128] = "";
+  char compw[256] = "";     // compressor for writing
+  char compr[256] = "";     // decompressor for reading
+  char ext[16]   = ".tar";  // default extension when no compression
+  char v1[2] = ""; char v2[2] = "";
+  if (c->threads <= 0) ((cfg_t*)c)->threads = 1; // safety
+  if (c->verbose) { strcpy(v1,"v"); strcpy(v2,"v"); }
 
   if (use_comp) {
     switch (c->comp) {
-      case CMP_GZIP:   snprintf(compw, sizeof(compw), " | gzip -c");       snprintf(compr,sizeof(compr),"gzip -d -c | "); break;
-      case CMP_PBZIP2: snprintf(compw, sizeof(compw), " | pbzip2 -p%d", c->threads); snprintf(compr,sizeof(compr),"pbzip2 -d -p%d -c | ", c->threads); break;
-      case CMP_ZSTD:   snprintf(compw, sizeof(compw), " | zstd -c -T%d", c->threads); snprintf(compr,sizeof(compr),"unzstd -c | "); break;
+      case CMP_NONE:
+        compw[0] = '\0'; compr[0] = '\0'; strcpy(ext, ".tar");
+        break;
+      case CMP_GZIP:
+        strcpy(compw, " | gzip -c");
+        strcpy(compr, "gzip -d -c | ");
+        strcpy(ext, ".tar.gz");
+        break;
+      case CMP_PBZIP2:
+        snprintf(compw, sizeof(compw), " | pbzip2 -p%d", c->threads);
+        snprintf(compr, sizeof(compr), "pbzip2 -d -p%d -c | ", c->threads);
+        strcpy(ext, ".tar.bz2");
+        break;
+      case CMP_ZSTD:
+        snprintf(compw, sizeof(compw), " | zstd -c -T%d", c->threads);
+        strcpy(compr, "unzstd -c | ");
+        strcpy(ext, ".tar.zst");
+        break;
       default: break;
     }
   }
 
-  snprintf(buf, bufsz,
-    "set -e; "
-    "cd -- '%s'; "
-    "tar -cf - -- '%s'%s | %star -xf - -C '%s'",
-    parent, base, compw, compr, c->dst
-  );
+  if (use_comp) {
+    /* Archive-at-source → copy to -d → extract at -d → cleanup (both sides) */
+    snprintf(buf, bufsz,
+      "set -e; "
+      "TS=$(date +%%Y%%m%%d%%H%%M%%S); "
+      "cd -- '%s'; "
+      "ARCH='%s.'\"$TS\"'%s'; "
+      "tar -c%sf - -- '%s'%s > \"$ARCH\"; "
+      "mkdir -p -- '%s'; "
+      "cp -f -- \"$ARCH\" '%s/'; "
+      "cd -- '%s'; "
+      "F=$(basename \"$ARCH\"); "
+      "cat -- \"$F\" | %star -x%sf - -C .; "
+      "rm -f -- \"$F\"; "
+      "cd -- '%s'; "
+      "rm -f -- \"$ARCH\"",
+      parent,
+      base, ext,
+      v1, base, compw,
+      c->dst,
+      c->dst,
+      c->dst,
+      compr, v2,
+      parent
+    );
+  } else {
+    /* Fast streaming path (no archive file) */
+    snprintf(buf, bufsz,
+      "set -e; "
+      "cd -- '%s'; "
+      "tar -c%sf - -- '%s' | tar -x%sf - -C '%s'",
+      parent, v1, base, v2, c->dst
+    );
+  }
 
-  free(srcdup); free(dircopy); free(basecopy);
+  free(dircopy); free(basecopy);
 }
 
 static void build_push_pipeline(char *buf, size_t bufsz, const cfg_t *c, int use_comp) {
   const char *parent = ".";
   const char *base = c->src;
 
-  char *srcdup = strdup(c->src);
   char *dircopy = strdup(c->src);
   char *basecopy = strdup(c->src);
-  if (!srcdup || !dircopy || !basecopy) die("OOM");
+  if (!dircopy || !basecopy) die("OOM");
 
   parent = dirname(dircopy);
   base   = basename(basecopy);
 
   char compw[128] = "";
   char compr[128] = "";
+  char v1[2] = ""; char v2[2] = "";
+  if (c->verbose) { strcpy(v1,"v"); strcpy(v2,"v"); }
   if (use_comp) {
     switch (c->comp) {
       case CMP_GZIP:   snprintf(compw, sizeof(compw), " | gzip -c");       snprintf(compr,sizeof(compr),"gzip -d -c | "); break;
@@ -170,29 +221,30 @@ static void build_push_pipeline(char *buf, size_t bufsz, const cfg_t *c, int use
   snprintf(buf, bufsz,
     "set -e; "
     "ssh -T -- '%s' \"mkdir -p -- '%s'\" && "
-    "cd -- '%s' && tar -cf - -- '%s'%s | ssh -T -- '%s' \"%star -xf - -C '%s'\"",
+    "cd -- '%s' && tar -c%sf - -- '%s'%s | ssh -T -- '%s' \"%star -x%sf - -C '%s'\"",
     c->remote, c->dst,
-    parent, base, compw,
-    c->remote, compr, c->dst
+    parent, v1, base, compw,
+    c->remote, compr, v2, c->dst
   );
 
-  free(srcdup); free(dircopy); free(basecopy);
+  free(dircopy); free(basecopy);
 }
 
 static void build_pull_pipeline(char *buf, size_t bufsz, const cfg_t *c, int use_comp) {
   const char *parent = ".";
   const char *base = c->src;
 
-  char *srcdup = strdup(c->src);
   char *dircopy = strdup(c->src);
   char *basecopy = strdup(c->src);
-  if (!srcdup || !dircopy || !basecopy) die("OOM");
+  if (!dircopy || !basecopy) die("OOM");
 
   parent = dirname(dircopy);
   base   = basename(basecopy);
 
   char compw[128] = "";
   char compr[128] = "";
+  char v1[2] = ""; char v2[2] = "";
+  if (c->verbose) { strcpy(v1,"v"); strcpy(v2,"v"); }
   if (use_comp) {
     switch (c->comp) {
       case CMP_GZIP:   snprintf(compw, sizeof(compw), " | gzip -c");       snprintf(compr,sizeof(compr),"gzip -d -c | "); break;
@@ -204,11 +256,11 @@ static void build_pull_pipeline(char *buf, size_t bufsz, const cfg_t *c, int use
 
   snprintf(buf, bufsz,
     "set -e; "
-    "ssh -T -- '%s' \"cd -- '%s' && tar -cf - -- '%s'%s\" | %star -xf - -C '%s'",
-    c->remote, parent, base, compw, compr, c->dst
+    "ssh -T -- '%s' \"cd -- '%s' && tar -c%sf - -- '%s'%s\" | %star -x%sf - -C '%s'",
+    c->remote, parent, v1, base, compw, compr, v2, c->dst
   );
 
-  free(srcdup); free(dircopy); free(basecopy);
+  free(dircopy); free(basecopy);
 }
 
 static int run_pipeline(const char *cmd) {
@@ -230,6 +282,7 @@ int main(int argc, char **argv) {
   c.threshold = DEFAULT_THRESHOLD;
   c.comp = CMP_NONE;
   c.threads = 60;
+  c.verbose = 0;
 
   // parse args
   for (int i = 2; i < argc; i++) {
@@ -241,6 +294,7 @@ int main(int argc, char **argv) {
     if (!strcmp(a,"--threshold")) { if (++i>=argc) die("Missing value for %s", a); c.threshold = parse_size(argv[i]); continue; }
     if (!strcmp(a,"--comp")) { if (++i>=argc) die("Missing value for %s", a); c.comp = parse_comp(argv[i]); continue; }
     if (!strcmp(a,"-p") || !strcmp(a,"--pbthreads")) { if (++i>=argc) die("Missing value for %s", a); c.threads = atoi(argv[i]); if (c.threads<=0) c.threads=1; continue; }
+    if (!strcmp(a,"-v") || !strcmp(a,"--verbose")) { c.verbose = 1; continue; }
     if (!strcmp(a,"-h") || !strcmp(a,"--help")) { usage(stdout); return 0; }
     die("Unknown option: %s", a);
   }
@@ -253,7 +307,7 @@ int main(int argc, char **argv) {
     if (!c.remote || !*c.remote) die("Mode '%s' requires --remote user@host", c.mode);
   }
 
-  // Decide compression based on threshold (dir only); explicit --comp forces compression.
+  // Decide compression: dir size vs threshold; explicit --comp forces compression.
   int use_comp = 0;
   if (is_dir(c.src)) {
     long long sz = dir_size(c.src);
